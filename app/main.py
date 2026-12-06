@@ -9,6 +9,8 @@ POST   /approvals             提交展期核准申请并自动排期
 GET    /approvals             列出全部核准单
 GET    /approvals/{order_id}  凭原单号查原排期与当前状态
 GET    /health                健康检查
+
+月度结算端点见 app/settlement_api.py（前缀 /settlements）。
 """
 from __future__ import annotations
 
@@ -20,7 +22,12 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from .database import NoScheduleError, NotFoundError, Repository
+from .database import (
+    NoScheduleError,
+    NotFoundError,
+    Repository,
+    SettlementError,
+)
 from .models import (
     ApprovalCreate,
     ApprovalResponse,
@@ -31,6 +38,7 @@ from .models import (
     SlotChoiceOut,
     VoidedLicenseOut,
 )
+from .settlement_api import router as settlement_router
 from .scheduling import SlotChoice, find_gaps_for_plan, find_schedule
 
 
@@ -41,15 +49,33 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="多馆巡展图录展期核准接口",
+    title="多馆巡展图录展期核准与月度结算接口",
     description=(
         "几家分馆共用同一版线上图录连续展出。登记照片许可（首尾都算），"
         "提交参展馆、版位首选/备图与展期要求后自动择优排期，"
-        "许可作废后可凭原单号复核原单是否仍然有效。"
+        "许可作废后可凭原单号复核原单是否仍然有效。\n\n"
+        "月度结算：馆员按馆、月、原单登记实展图号与日期段；同馆同图同日"
+        "只收一笔，按当天实展该图的不同单号均摊（余数按单号升序各补一分）；"
+        "首结锁定整数分/图/天单价，补报或撤回后重算，可开差额单或冲账重开；"
+        "凭账单号可查原账与更正账，各核准单累计入账与更正后实展一致。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
+    openapi_tags=[
+        {"name": "许可管理", "description": "照片在各馆的许可登记、列表与作废"},
+        {"name": "展期核准", "description": "提交核准申请、自动择优排期、凭单号复核"},
+        {
+            "name": "月度结算",
+            "description": (
+                "实展登记（馆+月+原单，整份替换）、共摊出账、差额单 / "
+                "冲账重开、账单链与核准单累计台账"
+            ),
+        },
+        {"name": "系统", "description": "健康检查"},
+    ],
 )
+
+app.include_router(settlement_router)
 
 
 def get_repo(request: Request) -> Repository:
@@ -73,6 +99,16 @@ async def not_found_handler(_: Request, exc: NotFoundError) -> JSONResponse:
     return JSONResponse(
         status_code=404,
         content={"detail": str(exc), "code": "NOT_FOUND"},
+    )
+
+
+@app.exception_handler(SettlementError)
+async def settlement_error_handler(
+    _: Request, exc: SettlementError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": str(exc), "code": exc.code},
     )
 
 
